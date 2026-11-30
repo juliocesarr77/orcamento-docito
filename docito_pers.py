@@ -132,6 +132,8 @@ def tabela_do_banco(client):
         return TABELA_PADRAO, 0
     valor = linhas[0].get("valor") or {}
     tabela = valor.get("tabela")
-    if not tabela or validar_tabela(tabela):
+    if not tabela:
+        return TABELA_PADRAO, int(valor.get("versao") or 0)   # linha sem tabela = padrão (o banco faz o mesmo)
+    if validar_tabela(tabela):
         raise ValueError("A tabela de precificação dos personalizados no banco está inválida.")
     return tuple(float(x) for x in tabela), int(valor.get("versao") or 0)

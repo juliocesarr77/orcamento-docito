@@ -145,6 +145,23 @@ def eh_tematico_cento(item):
     return item.get("tipo") == "unitario" and item_eh_ninho_tematico(item) and not item_eh_aplique(item) and item.get("cobranca") != "Unidade"
 
 
+def sincronizar_tabela_personalizados(carrinho):
+    """Personalizados ADICIONADOS nesta sessão precisam da tabela ATUAL do banco (o banco recusa versão antiga). True se atualizou algum item."""
+    novos = st.session_state.get("_ids_pers_novos", set())
+    alvo = [it for it in carrinho if it.get("id") in novos and eh_personalizado_novo(it)]
+    if not alvo:
+        return False
+    tabela, _versao = tabela_do_banco(supabase)
+    mudou = False
+    for it in alvo:
+        if list(it.get("tabela_pers") or []) != list(tabela):
+            it["tabela_pers"] = list(tabela)
+            mudou = True
+    if mudou:
+        invalidar_imagem()
+    return mudou
+
+
 def calcular_total_doces_pedido(itens):
     return sum(int(it.get("qtd", 0)) for it in itens if it.get("tipo") == "unitario" and not item_eh_aplique(it))
 
@@ -160,7 +177,7 @@ def calcular_subtotal_item(item, quantidade_total_doces=None, bruto_forcado=None
             bruto = total_personalizado(item["preco_cento"], qtd, item.get("tabela_pers"))
         elif item.get("preco_modo") == "docito" and item_eh_ninho_tematico(item) and item.get("preco_manual", False):
             bruto = total_docito(item["preco_cento"], qtd, item.get("acrescimo_personalizado"))  # valor já gravado pelo Studio: não recalcular pela regra antiga
-        elif item_eh_ninho_tematico(item) and item.get("preco_manual", False):
+        elif item_eh_ninho_tematico(item) and item.get("preco_manual", False) and item.get("preco_modo") is None:
             bruto = float(item["preco_cento"]) / 100 * qtd
         else:
             total_doces = max(int(quantidade_total_doces or qtd), 1)
@@ -588,6 +605,9 @@ def aplicar_preco_ninho(indice, chave):
     item = st.session_state.carrinho[indice]
     if item_eh_ninho_tematico(item):
         novo_preco = float(st.session_state[chave])
+        if item.get("preco_modo") == "docito" and novo_preco < PRECO_MINIMO and novo_preco != float(item.get("preco_cento", 0)):
+            st.session_state["_aviso_preco"] = "Este orçamento usa a regra anterior dos personalizados: o preço do cento não pode ser reduzido para menos de R$ 180,00."
+            return
         if eh_personalizado_novo(item) and novo_preco < PRECO_MINIMO:
             return  # o preço mínimo do cento personalizado é R$ 180,00
         item["preco_cento"] = novo_preco
@@ -682,7 +702,7 @@ def tela_criacao():
             placeholder="Ex.: Bananas de Pijamas — Foto",
             key="detalhes_ninho_tematico",
         )
-        st.caption(f"Personalizados: preço mínimo do cento R$ 180,00 (já inclui ejetor/carimbo). Até 99 un. vale a tabela de percentuais do Docito Studio (50 un. = 62% do cento); de 100 un. em diante, proporcional.")
+        st.caption(f"Personalizados: preço mínimo do cento R$ 180,00 (já inclui ejetor/carimbo). Até 99 un. vale a tabela de percentuais configurada no Docito Studio (padrão: 50 un. = 62% do cento); de 100 un. em diante, proporcional.")
     if produto["tipo"] == "unitario":
         c1, c2, c3 = st.columns([2, 1, 2])
         c1.text_input("Tipo de cobrança", value="Por unidade", disabled=True, key="tipo_unitario")
@@ -708,6 +728,7 @@ def tela_criacao():
                     st.error("Não foi possível ler a tabela de precificação dos personalizados. Tente novamente.")
                     st.stop()
                 novo_item.update({"preco_modo": "personalizado", "regra_preco": None, "tabela_pers": list(tabela_pers)})
+                st.session_state.setdefault("_ids_pers_novos", set()).add(novo_item["id"])
             invalidar_imagem()
             st.rerun()
     else:
@@ -785,6 +806,9 @@ def tela_criacao():
     st.caption("A faixa dos doces usa a quantidade total do pedido. O Ninho Temático com preço personalizado usa o valor informado.")
     total_doces = calcular_total_doces_pedido(st.session_state.carrinho)
     subtotais_carrinho = calcular_subtotais(st.session_state.carrinho, total_doces)
+    aviso_preco = st.session_state.pop("_aviso_preco", None)
+    if aviso_preco:
+        st.warning(aviso_preco)
     for i, item in enumerate(st.session_state.carrinho):
         if not item.get("id"):
             item["id"] = uuid4().hex
@@ -871,6 +895,14 @@ def tela_criacao():
         if not cliente.strip():
             st.warning("Por favor, preencha o nome da cliente!")
         else:
+            try:
+                tabela_mudou = sincronizar_tabela_personalizados(st.session_state.carrinho)
+            except Exception:
+                st.error("Não foi possível conferir a tabela de precificação dos personalizados. Tente novamente.")
+                st.stop()
+            if tabela_mudou:
+                st.warning("A tabela de percentuais dos personalizados foi atualizada no Docito Studio. Os valores foram recalculados: confira o total e salve novamente.")
+                st.stop()
             modo_edicao = bool(st.session_state.editando_id)
             with st.spinner("Gerando e salvando orçamento no Supabase..."):
                 try:

@@ -59,6 +59,13 @@ class MistasEGrupos(unittest.TestCase):
         itens = [trad("Brigadeiro de Chocolate", 40, 125), pers("Safari", 13, 200), pers("safari", 37, 200)]
         self.assertAlmostEqual(sum(s[0] for s in app.calcular_subtotais(itens)), app.calcular_resumo(itens, {"descricao": "", "valor": 0}, [], [], "")["subtotal"], places=2)
 
+    def test_item_faixas_nao_vira_proporcional(self):
+        # preco_modo "faixas" (Studio) segue a tabela de faixas, igual ao Studio e ao banco; só item SEM modo é proporcional
+        faixas = pers("A", 50, 160); faixas["preco_modo"] = "faixas"; faixas.pop("tabela_pers"); faixas["regra_preco"] = dict(app.REGRAS_PADRAO[160.0]) if 160.0 in app.REGRAS_PADRAO else None
+        sem_modo = dict(faixas); sem_modo.pop("preco_modo")
+        self.assertEqual(total([sem_modo]), 80.0)
+        self.assertNotEqual(total([faixas]), 80.0) if faixas["regra_preco"] else None
+
     def test_apliques_nao_contam(self):
         aplique = {"tipo": "unitario", "produto": "Aplique", "qtd": 100, "preco_cento": 500, "conta_como_doce": False, "cobranca": "Unidade", "desconto": ""}
         self.assertEqual(app.calcular_total_doces_pedido([trad("Brigadeiro de Chocolate", 50, 125), aplique]), 50)
@@ -84,6 +91,7 @@ class Historico(unittest.TestCase):
         self.assertEqual(dp.tabela_do_banco(Falso([])), (dp.TABELA_PADRAO, 0))
         with self.assertRaises(ValueError):
             dp.tabela_do_banco(Falso([{"valor": {"versao": 2, "tabela": [1, 2]}}]))   # inválida: não cai no padrão
+        self.assertEqual(dp.tabela_do_banco(Falso([{"valor": {"versao": 2}}])), (dp.TABELA_PADRAO, 2))   # linha sem tabela = padrão, como o banco
         class Quebrado(Falso):
             def execute(self): raise RuntimeError("rede")
         with self.assertRaises(RuntimeError):
