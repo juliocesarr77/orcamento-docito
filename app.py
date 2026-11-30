@@ -17,6 +17,7 @@ from docito_orders import mostrar_integracao
 from docito_auth import mostrar_login, exigir_acesso, sair
 from docito_catalog import CATALOGO_PADRAO, REGRAS_PADRAO, montar_catalogo
 from docito_settings import carregar_configuracao, mostrar_configuracoes
+from docito_pers import PRECO_MINIMO, brutos_personalizados, eh_personalizado_novo, tabela_do_banco, total_docito, total_personalizado
 
 # Mantenha logo.png e as fontes na mesma pasta deste arquivo.
 # Credenciais ficam somente nos Secrets do Streamlit (veja README.md).
@@ -140,15 +141,25 @@ def item_eh_ninho_tematico(item):
     return item.get("tematico", str(item.get("produto", "")).strip().casefold() == "ninho temático") is True
 
 
+def eh_tematico_cento(item):
+    return item.get("tipo") == "unitario" and item_eh_ninho_tematico(item) and not item_eh_aplique(item) and item.get("cobranca") != "Unidade"
+
+
 def calcular_total_doces_pedido(itens):
     return sum(int(it.get("qtd", 0)) for it in itens if it.get("tipo") == "unitario" and not item_eh_aplique(it))
 
 
-def calcular_subtotal_item(item, quantidade_total_doces=None):
+def calcular_subtotal_item(item, quantidade_total_doces=None, bruto_forcado=None):
     if item["tipo"] == "unitario":
         qtd = int(item["qtd"])
         if item.get("cobranca") == "Unidade" or item_eh_aplique(item):
             bruto = float(item.get("preco_unitario") or float(item["preco_cento"]) / 100) * qtd
+        elif bruto_forcado is not None:
+            bruto = bruto_forcado  # Fase 10: total do grupo de personalizados rateado entre as linhas
+        elif eh_personalizado_novo(item):
+            bruto = total_personalizado(item["preco_cento"], qtd, item.get("tabela_pers"))
+        elif item.get("preco_modo") == "docito" and item_eh_ninho_tematico(item) and item.get("preco_manual", False):
+            bruto = total_docito(item["preco_cento"], qtd, item.get("acrescimo_personalizado"))  # valor já gravado pelo Studio: não recalcular pela regra antiga
         elif item_eh_ninho_tematico(item) and item.get("preco_manual", False):
             bruto = float(item["preco_cento"]) / 100 * qtd
         else:
@@ -162,6 +173,13 @@ def calcular_subtotal_item(item, quantidade_total_doces=None):
         bruto = float(item["preco_kg"]) / 1000 * int(item["gramas"])
     desconto, descricao = calcular_desconto(bruto, item.get("desconto", ""))
     return bruto, desconto, descricao, bruto - desconto
+
+
+def calcular_subtotais(itens, quantidade_total_doces=None):
+    """Subtotais de todas as linhas, com o agrupamento dos personalizados (usar em tela, imagem e resumo)."""
+    qtd = calcular_total_doces_pedido(itens) if quantidade_total_doces is None else quantidade_total_doces
+    forcados = brutos_personalizados(itens)
+    return [calcular_subtotal_item(it, qtd, forcados.get(n)) for n, it in enumerate(itens)]
 
 
 def gerar_texto_item(item):
@@ -185,7 +203,7 @@ def calcular_total_adicionais(adicionais):
 
 def calcular_resumo(itens, embalagem_pedido, embalagens_especiais, adicionais, desconto_geral):
     qtd = calcular_total_doces_pedido(itens)
-    calculos = [calcular_subtotal_item(it, qtd) for it in itens]
+    calculos = calcular_subtotais(itens, qtd)
     emb = calcular_total_embalagens_pedido(embalagem_pedido)
     especiais = calcular_total_embalagens_especiais(embalagens_especiais)
     extras = calcular_total_adicionais(adicionais)
@@ -331,8 +349,9 @@ def gerar_imagem(cliente, data_entrega, itens, numero_orcamento,
     tamanho, espaco = (18, 42) if quantidade_linhas <= 8 else ((16, 36) if quantidade_linhas <= 12 else (14, 30))
     medida = ImageDraw.Draw(Image.new("RGB", (W, 100), "white"))
     linhas = []
-    for item in itens:
-        bruto, desc, desc_texto, total = calcular_subtotal_item(item, r["total_doces"])
+    subtotais_itens = calcular_subtotais(itens, r["total_doces"])
+    for item, subtotal_item in zip(itens, subtotais_itens):
+        bruto, desc, desc_texto, total = subtotal_item
         nome = gerar_texto_item(item)
         if desc_texto:
             nome += f" (-{desc_texto})"
@@ -568,7 +587,10 @@ def aplicar_preco_ninho(indice, chave):
     exigir_acesso()
     item = st.session_state.carrinho[indice]
     if item_eh_ninho_tematico(item):
-        item["preco_cento"] = float(st.session_state[chave])
+        novo_preco = float(st.session_state[chave])
+        if eh_personalizado_novo(item) and novo_preco < PRECO_MINIMO:
+            return  # o preço mínimo do cento personalizado é R$ 180,00
+        item["preco_cento"] = novo_preco
         item["preco_manual"] = True
         invalidar_imagem()
 
@@ -654,13 +676,13 @@ def tela_criacao():
     preco = produto.get("preco_cento")
     detalhes_ninho = ""
     if produto.get("tematico", nome == "Ninho Temático"):
-        preco = st.number_input(f"Preço do cento — {nome} (R$)", min_value=0.01, max_value=99999.99, value=float(preco), step=5.0, format="%.2f", key=f"preco_tema_{nome}_{st.session_state['_catalogo_revisao']}")
+        preco = st.number_input(f"Preço do cento — {nome} (R$)", min_value=PRECO_MINIMO, max_value=99999.99, value=max(float(preco), PRECO_MINIMO), step=5.0, format="%.2f", key=f"preco_tema_{nome}_{st.session_state['_catalogo_revisao']}")
         detalhes_ninho = st.text_input(
             "Tema",
             placeholder="Ex.: Bananas de Pijamas — Foto",
             key="detalhes_ninho_tematico",
         )
-        st.caption(f"Valor por unidade: {formatar_real(preco / 100)}. Calculado proporcionalmente à quantidade.")
+        st.caption(f"Personalizados: preço mínimo do cento R$ 180,00 (já inclui ejetor/carimbo). Até 99 un. vale a tabela de percentuais do Docito Studio (50 un. = 62% do cento); de 100 un. em diante, proporcional.")
     if produto["tipo"] == "unitario":
         c1, c2, c3 = st.columns([2, 1, 2])
         c1.text_input("Tipo de cobrança", value="Por unidade", disabled=True, key="tipo_unitario")
@@ -677,6 +699,15 @@ def tela_criacao():
                 "preco_manual": produto.get("tematico", nome == "Ninho Temático"), "desconto": desc.strip(),
                 "detalhes": detalhes_ninho.strip(),
             })
+            novo_item = st.session_state.carrinho[-1]
+            if eh_tematico_cento(novo_item):
+                try:
+                    tabela_pers, _versao_pers = tabela_do_banco(supabase)  # fonte única: banco oficial (sem tabela própria no Streamlit)
+                except Exception:
+                    st.session_state.carrinho.pop()
+                    st.error("Não foi possível ler a tabela de precificação dos personalizados. Tente novamente.")
+                    st.stop()
+                novo_item.update({"preco_modo": "personalizado", "regra_preco": None, "tabela_pers": list(tabela_pers)})
             invalidar_imagem()
             st.rerun()
     else:
@@ -753,11 +784,12 @@ def tela_criacao():
     st.subheader("🛒 Itens Selecionados")
     st.caption("A faixa dos doces usa a quantidade total do pedido. O Ninho Temático com preço personalizado usa o valor informado.")
     total_doces = calcular_total_doces_pedido(st.session_state.carrinho)
+    subtotais_carrinho = calcular_subtotais(st.session_state.carrinho, total_doces)
     for i, item in enumerate(st.session_state.carrinho):
         if not item.get("id"):
             item["id"] = uuid4().hex
         item_id = item["id"]
-        bruto, _, _, final = calcular_subtotal_item(item, total_doces)
+        bruto, _, _, final = subtotais_carrinho[i]
         alterou = False
         if item["tipo"] == "unitario":
             c1, c2, c3, c4 = st.columns([3, 1, 1.4, 0.5])
@@ -769,7 +801,7 @@ def tela_criacao():
                 alterou = True
             if item_eh_ninho_tematico(item):
                 chave = f"preco_edit_{item_id}"
-                st.number_input("Preço do cento deste Ninho Temático (R$)", min_value=0.01, value=float(item.get("preco_cento", 160)), step=5.0, format="%.2f", key=chave, on_change=aplicar_preco_ninho, args=(i, chave))
+                st.number_input("Preço do cento deste Ninho Temático (R$)", min_value=(PRECO_MINIMO if eh_personalizado_novo(item) else 0.01), value=max(float(item.get("preco_cento", 160)), PRECO_MINIMO if eh_personalizado_novo(item) else 0.01), step=5.0, format="%.2f", key=chave, on_change=aplicar_preco_ninho, args=(i, chave))
                 if item.get("preco_manual", False):
                     st.caption(f"Preço personalizado: {formatar_real(float(item['preco_cento']))} o cento.")
                 else:
